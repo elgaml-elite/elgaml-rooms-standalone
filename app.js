@@ -186,8 +186,7 @@ function renderRooms() {
 
 async function refreshRooms() {
   if (!sb) return;
-  const { data, error } = await sb.from('rooms').select('id,code,name,subject,host_name,host_id,created_at,last_seen,open,file')
-    .eq('open', true).order('created_at', { ascending: false }).limit(40);
+  const { data, error } = await sb.rpc('live_rooms');
   if (error) { console.warn(error); return; }
   S.rooms = data || [];
   const wrap = document.getElementById('rooms');
@@ -205,7 +204,7 @@ async function refreshRooms() {
     return `<div class="card" data-open="${esc(r.id)}" style="cursor:pointer">
       <div class="cav" style="width:38px;height:38px;padding:2px"><div class="in" style="font-size:13px">${esc(initials(r.name))}</div></div>
       <div style="flex:1;min-width:0">
-        <div class="rname">${esc(r.name)} ${r.file ? '<span class="dot"></span>' : ''}</div>
+        <div class="rname">${esc(r.name)} ${r.has_file ? '<span class="dot"></span>' : ''}</div>
         <div class="rmeta">
           ${liveNow ? '<span class="live"><i></i>مباشر</span><span class="dot"></span>' : '<span style="color:var(--ink3)">' + ago(r.created_at) + '</span><span class="dot"></span>'}
           <span>${esc(r.subject || 'عام')}</span><span class="dot"></span><span>${esc(r.host_name || '')}</span>
@@ -214,7 +213,11 @@ async function refreshRooms() {
       <div class="rgo">${ico('chev', 14)}</div>
     </div>`;
   }).join('');
-  wrap.querySelectorAll('[data-open]').forEach(el => el.addEventListener('click', () => go('#/room/' + el.dataset.open)));
+  wrap.querySelectorAll('[data-open]').forEach(el => el.addEventListener('click', () => {
+    const inp = document.getElementById('code');
+    if (inp) { inp.focus(); inp.scrollIntoView({ block: 'center' }); }
+    toast('الرومات بالدعوة — اكتب الكود اللي معاك');
+  }));
 }
 
 function newRoomSheet() {
@@ -230,11 +233,9 @@ function newRoomSheet() {
     if (name.length < 2) return (sheetEl.querySelector('#nr-err').textContent = 'اكتب اسم للروم');
     const btn = sheetEl.querySelector('#nr-go'); btn.disabled = true; btn.innerHTML = '<span class="spin"></span>';
     try {
-      const code = await freshCode();
-      const { data, error } = await sb.from('rooms').insert({
-        code, name, subject: sub || null, host_id: S.user.id, host_name: S.profile?.name || 'مضيف'
-      }).select().single();
+      const { data, error } = await sb.rpc('create_room', { p_name: name, p_subject: sub || null });
       if (error) throw error;
+      if (!data || !data.id) throw new Error('مش قادر أفتح الروم');
       closeSheet();
       go('#/room/' + data.id);
     } catch (e) {
@@ -257,11 +258,15 @@ async function freshCode() {
 async function joinByCode(raw) {
   const code = codeOf(raw);
   if (code.length !== 6) return toast('الكود ٦ أرقام', true);
-  const { data, error } = await sb.from('rooms').select('id,open').eq('code', code).limit(1);
-  if (error) return toast('حصلت مشكلة، جرب تاني', true);
-  if (!data || !data.length) return toast('مفيش روم بالكود ده', true);
-  if (!data[0].open) return toast('الروم ده اتقفل', true);
-  go('#/room/' + data[0].id);
+  const { data, error } = await sb.rpc('join_room', { p_code: code });
+  if (error) {
+    const m = String(error.message || '');
+    if (m.includes('no room')) return toast('مفيش روم بالكود ده', true);
+    if (m.includes('closed')) return toast('الروم ده اتقفل', true);
+    return toast('حصلت مشكلة، جرب تاني', true);
+  }
+  if (!data || !data.id) return toast('مفيش روم بالكود ده', true);
+  go('#/room/' + data.id);
 }
 
 /* -------------------------------- room -------------------------------- */
@@ -271,7 +276,7 @@ async function renderRoom(id) {
   if (!data.open) { toast('الروم ده اتقفل', true); return go('#/rooms'); }
   S.room = data; S.hostId = data.host_id; S.isHost = data.host_id === S.user.id;
   S.file = data.file || null; S.filePage = S.file?.page || 0;
-  S.strokes = []; S.chat = []; S.peers = {}; S.pcs = {}; S.micOn = true; S.mutedByHost = false;
+  S.strokes = []; S.chat = []; S.peers = {}; S.pcs = {}; S.pageUrls = {}; S.micOn = true; S.mutedByHost = false;
   S.joinedAt = Date.now(); S.layer = S.file ? 'file' : 'board';
 
   app.innerHTML = `
@@ -354,7 +359,7 @@ function startClock() {
 async function joinChannel() {
   const roomId = S.room.id;
   const ch = sb.channel('room:' + roomId, {
-    config: { presence: { key: S.user.id }, broadcast: { self: false } }
+    config: { private: true, presence: { key: S.user.id }, broadcast: { self: false } }
   });
   S.ch = ch;
 
@@ -376,6 +381,7 @@ async function joinChannel() {
   });
 
   ch.on('broadcast', { event: 'clear' }, () => { S.strokes = []; drawAll(); });
+  ch.on('broadcast', { event: 'reload' }, () => { loadStrokes(); });
 
   ch.on('broadcast', { event: 'sig' }, async ({ payload }) => {
     if (!payload || payload.to !== S.user.id) return;
@@ -606,7 +612,7 @@ function wireCanvas() {
   const start = (e) => {
     e.preventDefault();
     S.drawing = true;
-    S.cur = { tool: S.tool, color: S.color, size: S.size, layer: S.layer, page: S.filePage, p: [pos(e, cv)] };
+    S.cur = { tool: S.tool, color: S.color, size: S.size, layer: S.layer, page: S.filePage, author: S.user.id, p: [pos(e, cv)] };
     cv.setPointerCapture?.(e.pointerId);
     drawAll(); drawStroke(cv.getContext('2d'), cv, S.cur);
   };
@@ -623,7 +629,10 @@ function wireCanvas() {
     if (!s || s.p.length < 1) return;
     S.strokes.push(s); drawAll();
     S.ch?.send({ type: 'broadcast', event: 'stroke', payload: s });
-    try { await sb.from('strokes').insert({ room_id: S.room.id, layer: s.layer, page: s.page || 0, data: s, author: S.user.id }); } catch (e) { console.warn(e); }
+    try {
+      const { data: ins } = await sb.from('strokes').insert({ room_id: S.room.id, layer: s.layer, page: s.page || 0, data: s, author: S.user.id }).select('id').single();
+      if (ins) s.sid = ins.id;
+    } catch (e) { console.warn(e); }
   };
   cv.addEventListener('pointerdown', start);
   cv.addEventListener('pointermove', move);
@@ -633,9 +642,9 @@ function wireCanvas() {
 }
 
 async function loadStrokes() {
-  const { data, error } = await sb.from('strokes').select('data,layer,page')
+  const { data, error } = await sb.from('strokes').select('id,data,layer,page,author')
     .eq('room_id', S.room.id).order('id', { ascending: true }).limit(4000);
-  if (!error && data) S.strokes = data.map(r => ({ ...r.data, layer: r.layer, page: r.page }));
+  if (!error && data) S.strokes = data.map(r => ({ ...r.data, sid: r.id, author: r.author, layer: r.layer, page: r.page }));
   setupCanvas(); wireCanvas();
   if (S.file) applyFile();
 }
@@ -650,8 +659,9 @@ function applyFile() {
     img.classList.add('hide'); tag.textContent = 'سبورة'; ptag.style.display = 'none';
     S.layer = 'board'; drawAll(); return;
   }
-  const url = S.file.pages[S.filePage] || S.file.pages[0];
-  img.src = url; img.classList.remove('hide');
+  const path = S.file.pages[S.filePage] || S.file.pages[0];
+  signedUrl(path).then(u => { img.src = u; img.classList.remove('hide'); })
+    .catch(() => { img.classList.add('hide'); toast('مش قادر أحمّل صفحة الملف', true); });
   tag.textContent = 'FILE';
   ptag.style.display = '';
   ptag.innerHTML = `<span data-pg="-1" style="padding:0 6px">‹</span>${S.filePage + 1}/${S.file.pages.length}<span data-pg="1" style="padding:0 6px">›</span>`;
@@ -662,7 +672,7 @@ function applyFile() {
     if (next === S.filePage) return;
     S.filePage = next; S.file.page = next; applyFile();
     S.ch?.send({ type: 'broadcast', event: 'page', payload: { page: next } });
-    sb.from('rooms').update({ file: S.file }).eq('id', S.room.id).then(() => {});
+    sb.rpc('set_room_file', { p_room: S.room.id, p_file: S.file }).then(() => {});
   }));
   drawAll();
 }
@@ -695,7 +705,7 @@ async function openFile(file) {
       pages.push(await uploadPage(c, 1));
     }
     S.file = { name: file.name, pages, page: 0 }; S.filePage = 0;
-    await sb.from('rooms').update({ file: S.file }).eq('id', S.room.id);
+    await sb.rpc('set_room_file', { p_room: S.room.id, p_file: S.file });
     S.ch.send({ type: 'broadcast', event: 'file', payload: S.file });
     applyFile();
     toast('الملف اتفتح للكل');
@@ -709,13 +719,21 @@ function loadImage(src) {
   return new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = src; });
 }
 
+async function signedUrl(path) {
+  S.pageUrls = S.pageUrls || {};
+  if (S.pageUrls[path]) return S.pageUrls[path];
+  const { data, error } = await sb.storage.from('room-files').createSignedUrl(path, 60 * 60 * 12);
+  if (error) throw error;
+  S.pageUrls[path] = data.signedUrl;
+  return data.signedUrl;
+}
+
 async function uploadPage(canvas, i) {
   const blob = await new Promise(r => canvas.toBlob(r, 'image/jpeg', 0.72));
   const path = `${S.room.id}/${Date.now()}_${i}.jpg`;
   const { error } = await sb.storage.from('room-files').upload(path, blob, { contentType: 'image/jpeg', upsert: true });
   if (error) throw error;
-  const { data } = sb.storage.from('room-files').getPublicUrl(path);
-  return data.publicUrl;
+  return path;
 }
 
 /* -------------------------------- chat -------------------------------- */
@@ -745,15 +763,11 @@ function wireRoom() {
   document.getElementById('openfile').addEventListener('click', () => document.getElementById('fileinput').click());
   document.getElementById('fileinput').addEventListener('change', (e) => { const f = e.target.files[0]; e.target.value = ''; openFile(f); });
   document.getElementById('undo').addEventListener('click', async () => {
-    const mine = [...S.strokes].reverse().find(s => s.layer === S.layer && (s.page || 0) === S.filePage);
-    if (!mine) return;
+    const mine = [...S.strokes].reverse().find(s => s.layer === S.layer && (s.page || 0) === S.filePage && s.sid && String(s.author) === String(S.user.id));
+    if (!mine) return toast('مفيش خط ليك تتراجع عنه');
     S.strokes.splice(S.strokes.indexOf(mine), 1); drawAll();
-    S.ch?.send({ type: 'broadcast', event: 'clear', payload: {} });
-    // rebuild for others
-    await sb.from('strokes').delete().eq('room_id', S.room.id).eq('layer', S.layer).eq('page', S.filePage);
-    for (const s of S.strokes.filter(x => x.layer === S.layer && (x.page || 0) === S.filePage)) {
-      await sb.from('strokes').insert({ room_id: S.room.id, layer: s.layer, page: s.page || 0, data: s, author: S.user.id });
-    }
+    try { await sb.from('strokes').delete().eq('id', mine.sid); } catch (e) { console.warn(e); }
+    S.ch?.send({ type: 'broadcast', event: 'reload', payload: {} });
   });
   document.getElementById('toboard').addEventListener('click', () => {
     if (!S.file) return toast('مفيش ملف مفتوح — دي السبورة');
@@ -800,12 +814,12 @@ async function leaveRoom(kicked) {
       if (S.isHost) {
         if (others.length) {
           const next = others[0];
-          await sb.from('rooms').update({ host_id: next.id, host_name: next.name || 'مضيف' }).eq('id', S.room.id);
+          await sb.rpc('transfer_host', { p_room: S.room.id, p_next: next.id, p_name: next.name || 'مضيف' });
         } else {
-          await sb.from('rooms').update({ open: false, last_seen: new Date().toISOString() }).eq('id', S.room.id);
+          await sb.rpc('close_room', { p_room: S.room.id });
         }
       } else {
-        await sb.from('rooms').update({ last_seen: new Date().toISOString() }).eq('id', S.room.id);
+        await sb.rpc('touch_room', { p_room: S.room.id });
       }
     } catch (e) { console.warn(e); }
   }
